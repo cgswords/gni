@@ -9,42 +9,6 @@ use inquire::{InquireError, Text};
 use std::io::{self, Write};
 use std::process::Command;
 
-#[derive(Clone, Copy)]
-enum Action {
-    SwitchBranch,
-    RebaseOntoBranch,
-    NewBranch,
-    RenameCurrentBranch,
-    PushUp,
-    RebaseOntoMain,
-    CleanupOntoMain,
-    Stash,
-    PopStash,
-    CherryPickFromBranch,
-    DeleteMergedBranches,
-    Exit,
-}
-
-const ACTIONS: &[(Action, &str)] = &[
-    (Action::SwitchBranch, "Switch branch"),
-    (Action::RebaseOntoBranch, "Rebase onto branch"),
-    (Action::NewBranch, "New branch"),
-    (Action::RenameCurrentBranch, "Rename current branch"),
-    (Action::PushUp, "Push up"),
-    (Action::RebaseOntoMain, "Rebase onto main"),
-    (Action::CleanupOntoMain, "Cleanup onto main"),
-    (Action::Stash, "Stash"),
-    (Action::PopStash, "Pop stash"),
-    (Action::CherryPickFromBranch, "Cherry-pick from branch"),
-    (Action::DeleteMergedBranches, "Delete merged branches"),
-    (Action::Exit, "Exit"),
-];
-
-enum Selection {
-    Selected(usize),
-    Interactive(usize),
-}
-
 /// RAII guard that restores terminal state on drop.
 struct RawModeGuard;
 
@@ -70,46 +34,13 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Action returned `Ok(true)` if it ran a command (should exit),
-/// `Ok(false)` if the user cancelled back to the menu.
-type ActionResult = Result<bool, String>;
-
 fn main() {
-    let labels: Vec<&str> = ACTIONS.iter().map(|(_, label)| *label).collect();
-
     loop {
-        let current = get_current_branch();
-        let status_line = get_short_status();
-        let header = format!("gni — on {}  {}", current, status_line);
-
-        let Some(selection) = menu_select(&header, &labels, false) else {
-            // Esc/q/Ctrl+C on main menu → back to top
-            continue;
-        };
-        let idx = match &selection {
-            Selection::Selected(i) | Selection::Interactive(i) => *i,
-        };
-        let (action, _) = ACTIONS[idx];
-
-        let result = match action {
-            Action::SwitchBranch => switch_branch(),
-            Action::RebaseOntoBranch => rebase_onto_branch(),
-            Action::NewBranch => new_branch(),
-            Action::RenameCurrentBranch => rename_branch(&current),
-            Action::PushUp => push_up(),
-            Action::RebaseOntoMain => rebase_onto_main(),
-            Action::CleanupOntoMain => cleanup_onto_main(),
-            Action::Stash => stash(),
-            Action::PopStash => pop_stash(),
-            Action::CherryPickFromBranch => cherry_pick_from_branch(),
-            Action::DeleteMergedBranches => delete_merged_branches(),
-            Action::Exit => return,
-        };
-
-        match result {
-            Ok(true) => return,           // command ran, exit
-            Ok(false) => continue,        // cancelled, back to menu
-            Err(e) => {
+        match branch_view() {
+            ViewResult::Exit => return,
+            ViewResult::Acted => return,
+            ViewResult::Back => continue,
+            ViewResult::Error(e) => {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }
@@ -117,8 +48,282 @@ fn main() {
     }
 }
 
-/// Show an arrow-key menu. Returns the selection or None if cancelled.
-fn menu_select(title: &str, items: &[&str], allow_interactive: bool) -> Option<Selection> {
+enum ViewResult {
+    Exit,
+    Acted,
+    Back,
+    Error(String),
+}
+
+fn branch_view() -> ViewResult {
+    let _guard = RawModeGuard::activate();
+    let mut stdout = io::stdout();
+
+    let mut selected: usize = 0;
+
+    loop {
+        let current = get_current_branch();
+        let branches = get_local_branches();
+        if branches.is_empty() {
+            drop(_guard);
+            eprintln!("No local branches found.");
+            return ViewResult::Exit;
+        }
+
+        // Clamp selection
+        if selected >= branches.len() {
+            selected = branches.len() - 1;
+        }
+
+        // Draw
+        execute!(stdout, cursor::MoveTo(0, 0), terminal::Clear(ClearType::All)).unwrap();
+
+        let status_line = get_short_status();
+        let header = format!("gni — on {}  {}", current, status_line);
+        execute!(stdout, style::PrintStyledContent(header.bold())).unwrap();
+
+        // Key hints
+        let hints = [
+            "[s]witch  [r]ebase  [i]nteractive rebase  re[b]ase onto main",
+            "[n]ame  [p]ush up  [c]herry-pick  [d]elete merged  [x/Esc] exit",
+        ];
+        for (row, hint) in hints.iter().enumerate() {
+            execute!(
+                stdout,
+                cursor::MoveTo(0, (row + 1) as u16),
+                style::PrintStyledContent(hint.dark_grey())
+            )
+            .unwrap();
+        }
+
+        // Branch list
+        let list_start = 4u16;
+        for (i, branch) in branches.iter().enumerate() {
+            execute!(stdout, cursor::MoveTo(0, list_start + i as u16)).unwrap();
+            let is_current = branch == &current;
+            let marker = if is_current { "* " } else { "  " };
+
+            if i == selected {
+                execute!(
+                    stdout,
+                    style::PrintStyledContent(
+                        format!("  > {}{}", marker, branch).green().bold()
+                    )
+                )
+                .unwrap();
+            } else {
+                let line = format!("    {}{}", marker, branch);
+                if is_current {
+                    execute!(stdout, style::PrintStyledContent(line.cyan())).unwrap();
+                } else {
+                    write!(stdout, "{}", line).unwrap();
+                }
+            }
+        }
+        stdout.flush().unwrap();
+
+        // Read input
+        let Ok(Event::Key(KeyEvent {
+            code, modifiers, ..
+        })) = event::read()
+        else {
+            continue;
+        };
+
+        if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+            return ViewResult::Exit;
+        }
+
+        let selected_branch = branches[selected].clone();
+
+        match code {
+            // Navigation
+            KeyCode::Up | KeyCode::Char('k') => {
+                if selected > 0 {
+                    selected -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if selected + 1 < branches.len() {
+                    selected += 1;
+                }
+            }
+
+            // Exit
+            KeyCode::Esc | KeyCode::Char('x') | KeyCode::Char('q') => {
+                return ViewResult::Exit;
+            }
+
+            // Switch
+            KeyCode::Char('s') | KeyCode::Enter => {
+                if selected_branch == current {
+                    continue;
+                }
+                if !confirm(&_guard, &format!("Switch to '{}'?", selected_branch)) {
+                    continue;
+                }
+                drop(_guard);
+                println!("$ git switch {}", selected_branch);
+                return match run_git(&["switch", &selected_branch]) {
+                    Ok(()) => ViewResult::Acted,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Rebase onto selected
+            KeyCode::Char('r') => {
+                if !confirm(
+                    &_guard,
+                    &format!("Rebase onto '{}'?", selected_branch),
+                ) {
+                    continue;
+                }
+                drop(_guard);
+                println!("$ git rebase {}", selected_branch);
+                return match run_git(&["rebase", &selected_branch]) {
+                    Ok(()) => ViewResult::Acted,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Interactive rebase onto selected
+            KeyCode::Char('i') => {
+                if !confirm(
+                    &_guard,
+                    &format!("Interactive rebase onto '{}'?", selected_branch),
+                ) {
+                    continue;
+                }
+                drop(_guard);
+                println!("$ git rebase -i {}", selected_branch);
+                return match run_git(&["rebase", "-i", &selected_branch]) {
+                    Ok(()) => ViewResult::Acted,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Rebase onto main
+            KeyCode::Char('b') => {
+                let default = get_default_branch();
+                if !confirm(
+                    &_guard,
+                    &format!("Fetch and rebase onto origin/{}?", default),
+                ) {
+                    continue;
+                }
+                drop(_guard);
+                return match fetch_and_rebase_main() {
+                    Ok(()) => ViewResult::Acted,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Rename current branch
+            KeyCode::Char('n') => {
+                drop(_guard);
+                let result = rename_branch(&current);
+                return match result {
+                    Ok(true) => ViewResult::Acted,
+                    Ok(false) => ViewResult::Back,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Push up
+            KeyCode::Char('p') => {
+                if !confirm(&_guard, &format!("Push '{}' to origin?", current)) {
+                    continue;
+                }
+                drop(_guard);
+                println!("$ git push -u origin {}", current);
+                return match run_git(&["push", "-u", "origin", &current]) {
+                    Ok(()) => ViewResult::Acted,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Cherry-pick from selected branch
+            KeyCode::Char('c') => {
+                drop(_guard);
+                let result = cherry_pick_from(&selected_branch);
+                return match result {
+                    Ok(true) => ViewResult::Acted,
+                    Ok(false) => ViewResult::Back,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            // Delete merged branches
+            KeyCode::Char('d') => {
+                drop(_guard);
+                let result = delete_merged_branches();
+                return match result {
+                    Ok(true) => ViewResult::Acted,
+                    Ok(false) => ViewResult::Back,
+                    Err(e) => ViewResult::Error(e),
+                };
+            }
+
+            _ => {}
+        }
+    }
+}
+
+/// Show a y/n confirmation in the bottom area. Returns true if confirmed.
+/// Redraws the branch view after.
+fn confirm(_guard: &RawModeGuard, message: &str) -> bool {
+    let mut stdout = io::stdout();
+    let (_, rows) = terminal::size().unwrap_or((80, 24));
+    let prompt_row = rows - 1;
+
+    // Show prompt
+    execute!(stdout, cursor::MoveTo(0, prompt_row)).unwrap();
+    execute!(
+        stdout,
+        style::PrintStyledContent(format!("{} [y/N] ", message).yellow().bold())
+    )
+    .unwrap();
+    stdout.flush().unwrap();
+
+    // Wait for answer
+    loop {
+        if let Ok(Event::Key(KeyEvent { code, .. })) = event::read() {
+            // Clear the prompt line
+            execute!(
+                stdout,
+                cursor::MoveTo(0, prompt_row),
+                terminal::Clear(ClearType::CurrentLine)
+            )
+            .unwrap();
+            return match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => true,
+                _ => false,
+            };
+        }
+    }
+}
+
+/// Prompt for text input (drops raw mode). Esc/Ctrl+C cancels.
+fn prompt_input(prompt: &str) -> Option<String> {
+    match Text::new(prompt).prompt() {
+        Ok(val) => {
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => None,
+        Err(e) => {
+            eprintln!("Input error: {}", e);
+            None
+        }
+    }
+}
+
+/// Arrow-key submenu (used for cherry-pick commit selection, stash, etc).
+fn menu_select(title: &str, items: &[&str]) -> Option<usize> {
     if items.is_empty() {
         return None;
     }
@@ -130,16 +335,10 @@ fn menu_select(title: &str, items: &[&str], allow_interactive: bool) -> Option<S
     loop {
         execute!(stdout, cursor::MoveTo(0, 0), terminal::Clear(ClearType::All)).unwrap();
         execute!(stdout, style::PrintStyledContent(title.bold())).unwrap();
-
-        let hint = if allow_interactive {
-            "[Enter/Space] select  [i] interactive rebase  [q/Esc] cancel"
-        } else {
-            "[Enter/Space] select  [q/Esc] cancel"
-        };
         execute!(
             stdout,
             cursor::MoveTo(0, 1),
-            style::PrintStyledContent(hint.dark_grey())
+            style::PrintStyledContent("[Enter] select  [Esc] cancel".dark_grey())
         )
         .unwrap();
 
@@ -175,36 +374,10 @@ fn menu_select(title: &str, items: &[&str], allow_interactive: bool) -> Option<S
                         selected += 1;
                     }
                 }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    return Some(Selection::Selected(selected));
-                }
-                KeyCode::Char('i') if allow_interactive => {
-                    return Some(Selection::Interactive(selected));
-                }
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    return None;
-                }
+                KeyCode::Enter | KeyCode::Char(' ') => return Some(selected),
+                KeyCode::Esc | KeyCode::Char('q') => return None,
                 _ => {}
             }
-        }
-    }
-}
-
-/// Prompt for text input. Esc/Ctrl+C cancels back to menu.
-fn prompt_input(prompt: &str) -> Option<String> {
-    match Text::new(prompt).prompt() {
-        Ok(val) => {
-            let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        }
-        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => None,
-        Err(e) => {
-            eprintln!("Input error: {}", e);
-            None
         }
     }
 }
@@ -224,7 +397,6 @@ fn validate_branch_name(name: &str) -> Result<(), String> {
 
 // ── Git helpers ──
 
-/// Run a git command and capture stdout. Returns an error if git exits non-zero.
 fn git_output(args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .args(args)
@@ -278,23 +450,6 @@ fn get_default_branch() -> String {
     }
 }
 
-/// Fetch the default branch from origin and return (default_name, remote_ref).
-fn fetch_default_branch() -> Result<(String, String), String> {
-    let default = get_default_branch();
-    let status = Command::new("git")
-        .args(["fetch", "origin", &default])
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
-        .map_err(|e| format!("failed to run git fetch: {}", e))?;
-    if !status.success() {
-        return Err("git fetch failed".to_string());
-    }
-    let remote_ref = format!("origin/{}", default);
-    Ok((default, remote_ref))
-}
-
 fn run_git(args: &[&str]) -> Result<(), String> {
     let status = Command::new("git")
         .args(args)
@@ -324,62 +479,27 @@ fn run_git_status(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Present a branch selection menu, returning the chosen branch name and selection type.
-fn pick_branch(title: &str, allow_interactive: bool) -> Option<(String, Selection)> {
-    let branches = get_local_branches();
-    if branches.is_empty() {
-        println!("No local branches found.");
-        return None;
-    }
-    let refs: Vec<&str> = branches.iter().map(|s| s.as_str()).collect();
-    menu_select(title, &refs, allow_interactive)
-        .map(|sel| {
-            let idx = match &sel {
-                Selection::Selected(i) | Selection::Interactive(i) => *i,
-            };
-            (branches[idx].clone(), sel)
-        })
-}
-
 // ── Actions ──
 
-fn switch_branch() -> ActionResult {
-    let Some((branch, _)) = pick_branch("Switch to branch", false) else {
-        return Ok(false);
-    };
-    println!("$ git switch {}", branch);
-    run_git(&["switch", &branch])?;
-    Ok(true)
-}
-
-fn rebase_onto_branch() -> ActionResult {
-    let Some((branch, sel)) = pick_branch("Rebase onto branch  (i = interactive)", true) else {
-        return Ok(false);
-    };
-    match sel {
-        Selection::Interactive(_) => {
-            println!("$ git rebase -i {}", branch);
-            run_git(&["rebase", "-i", &branch])?;
-        }
-        Selection::Selected(_) => {
-            println!("$ git rebase {}", branch);
-            run_git(&["rebase", &branch])?;
-        }
+fn fetch_and_rebase_main() -> Result<(), String> {
+    let default = get_default_branch();
+    println!("$ git fetch origin {}", default);
+    let status = Command::new("git")
+        .args(["fetch", "origin", &default])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to run git fetch: {}", e))?;
+    if !status.success() {
+        return Err("git fetch failed".to_string());
     }
-    Ok(true)
+    let remote_ref = format!("origin/{}", default);
+    println!("$ git rebase {}", remote_ref);
+    run_git(&["rebase", &remote_ref])
 }
 
-fn new_branch() -> ActionResult {
-    let Some(name) = prompt_input("New branch name:") else {
-        return Ok(false);
-    };
-    validate_branch_name(&name)?;
-    println!("$ git switch -c {}", name);
-    run_git(&["switch", "-c", &name])?;
-    Ok(true)
-}
-
-fn rename_branch(current: &str) -> ActionResult {
+fn rename_branch(current: &str) -> Result<bool, String> {
     let Some(name) = prompt_input(&format!("Rename '{}' to:", current)) else {
         return Ok(false);
     };
@@ -389,80 +509,16 @@ fn rename_branch(current: &str) -> ActionResult {
     Ok(true)
 }
 
-fn push_up() -> ActionResult {
-    let branch = get_current_branch();
-    println!("$ git push -u origin {}", branch);
-    run_git(&["push", "-u", "origin", &branch])?;
-    Ok(true)
-}
-
-fn rebase_onto_main() -> ActionResult {
-    let (_default, remote_ref) = fetch_default_branch()?;
-    println!("$ git rebase {}", remote_ref);
-    run_git(&["rebase", &remote_ref])?;
-    Ok(true)
-}
-
-fn cleanup_onto_main() -> ActionResult {
-    let (default, remote_ref) = fetch_default_branch()?;
-
-    let merge_base = git_output(&["merge-base", &remote_ref, "HEAD"])?;
-    if merge_base.is_empty() {
-        return Err(format!("Could not find merge-base with {}", remote_ref));
-    }
-
-    let short = &merge_base[..8.min(merge_base.len())];
-    println!("$ git rebase --onto {} {} HEAD", remote_ref, short);
-    println!("  (replaying only commits not already in {})", default);
-    run_git(&["rebase", "--onto", &remote_ref, &merge_base, "HEAD"])?;
-    Ok(true)
-}
-
-fn stash() -> ActionResult {
-    match prompt_input("Stash message (Enter for default, Esc to cancel):") {
-        Some(msg) => {
-            println!("$ git stash push -m \"{}\"", msg);
-            run_git(&["stash", "push", "-m", &msg])?;
-        }
-        None => {
-            println!("$ git stash push");
-            run_git(&["stash", "push"])?;
-        }
-    }
-    Ok(true)
-}
-
-fn pop_stash() -> ActionResult {
-    let stash_list = git_output(&["stash", "list"]).unwrap_or_default();
-    if stash_list.is_empty() {
-        println!("No stashes found.");
-        return Ok(false);
-    }
-    let entries: Vec<&str> = stash_list.lines().collect();
-    let Some(Selection::Selected(idx)) = menu_select("Pop stash", &entries, false) else {
-        return Ok(false);
-    };
-    let stash_ref = format!("stash@{{{}}}", idx);
-    println!("$ git stash pop {}", stash_ref);
-    run_git(&["stash", "pop", &stash_ref])?;
-    Ok(true)
-}
-
-fn cherry_pick_from_branch() -> ActionResult {
-    let Some((branch, _)) = pick_branch("Cherry-pick from which branch?", false) else {
-        return Ok(false);
-    };
-
-    let log = git_output(&["log", &branch, "-20", "--format=%h  %s"])?;
+fn cherry_pick_from(branch: &str) -> Result<bool, String> {
+    let log = git_output(&["log", branch, "-20", "--format=%h  %s"])?;
     if log.is_empty() {
         println!("No commits found on {}", branch);
         return Ok(false);
     }
     let commits: Vec<&str> = log.lines().collect();
-    let Some(Selection::Selected(cidx)) = menu_select(
+    let Some(cidx) = menu_select(
         &format!("Pick a commit from {}", branch),
         &commits,
-        false,
     ) else {
         return Ok(false);
     };
@@ -472,8 +528,22 @@ fn cherry_pick_from_branch() -> ActionResult {
     Ok(true)
 }
 
-fn delete_merged_branches() -> ActionResult {
-    let (_default, remote_ref) = fetch_default_branch()?;
+fn delete_merged_branches() -> Result<bool, String> {
+    let default = get_default_branch();
+    println!("$ git fetch origin {}", default);
+    let fetch_ok = Command::new("git")
+        .args(["fetch", "origin", &default])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !fetch_ok {
+        return Err("git fetch failed".to_string());
+    }
+
+    let remote_ref = format!("origin/{}", default);
     let current = get_current_branch();
 
     let merged_output =
@@ -509,9 +579,7 @@ fn delete_merged_branches() -> ActionResult {
     } else {
         let labels: Vec<&str> = merged.iter().map(|s| s.as_str()).collect();
         loop {
-            let Some(Selection::Selected(idx)) =
-                menu_select("Delete branch (q to stop)", &labels, false)
-            else {
+            let Some(idx) = menu_select("Delete branch (q to stop)", &labels) else {
                 break;
             };
             let branch = &merged[idx];
